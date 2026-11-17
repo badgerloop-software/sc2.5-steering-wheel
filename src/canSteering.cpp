@@ -301,6 +301,9 @@ void CANSteering::sendSteeringData() {
     digital_payload |= (local_crz_inc ? 1U : 0U) << 6;
     digital_payload |= (local_crz_dec ? 1U : 0U) << 7;
 
+    uint8_t steering_on = 1;
+    send_success &= this->sendMessage(0x399, (void*)&steering_on, sizeof(uint8_t));
+
     uint8_t control_payload[2] = {
         digital_payload, static_cast<uint8_t>(local_regen_button_pressed ? 1U : 0U)
     };
