@@ -162,7 +162,7 @@ void CANSteering::readHandler(CanFrame msg) {
         case CRUISE_STATUS_INPUT_ID: {
             // PDC cruise status: byte 0 = active, bytes 1-4 = target MPH.
             // This is emitted when the PDC accepts a target or state change.
-            if (msg.data_length_code >= 1 + sizeof(float)) {
+            if (!msg.extd && !msg.rtr && msg.data_length_code >= 1 + sizeof(float)) {
                 local_cruise_active = msg.data[0] != 0;
                 memcpy(&local_cruise_set_speed_mph, &msg.data[1],
                        sizeof(local_cruise_set_speed_mph));
@@ -257,6 +257,9 @@ void CANSteering::readHandler(CanFrame msg) {
         speedsig = local_speedsig;
     }
     if (update_cruise) {
+        if (!local_cruise_active) {
+            paddle_cancel_requested = false;
+        }
         cruise_active = local_cruise_active;
         cruise_set_speed_mph = local_cruise_set_speed_mph;
     }
@@ -274,7 +277,8 @@ void CANSteering::sendSteeringData() {
     Digital_Data local_digital_data = const_cast<Digital_Data&>(digital_data);
     uint8_t local_drive_mode = drive_mode;
     bool local_hazards = hazards;
-    bool local_regen_button_pressed = regen_button_pressed;
+    // The PDC cancels cruise on the regen-button bit. Braking torque is sent on 0x301.
+    bool local_cancel_cruise = regen_button_pressed || paddle_cancel_requested;
     bool local_crz_main = crz_main;
     bool local_crz_inc = crz_inc;
     bool local_crz_dec = crz_dec;
@@ -305,7 +309,7 @@ void CANSteering::sendSteeringData() {
     send_success &= this->sendMessage(0x399, (void*)&steering_on, sizeof(uint8_t));
 
     uint8_t control_payload[2] = {
-        digital_payload, static_cast<uint8_t>(local_regen_button_pressed ? 1U : 0U)
+        digital_payload, static_cast<uint8_t>(local_cancel_cruise ? 1U : 0U)
     };
     bool tx_ok = this->sendMessage(0x300, control_payload, sizeof(control_payload), CAN_SEND_TIMEOUT_MS);
     send_success &= tx_ok;

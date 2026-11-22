@@ -9,6 +9,7 @@ volatile uint16_t number_reads = 0;
 volatile bool hazards = 0;
 volatile uint8_t drive_mode = 0;
 volatile bool regen_button_pressed = false;
+volatile bool paddle_cancel_requested = false;
 volatile bool crz_main = false;
 volatile bool crz_inc = false;
 volatile bool crz_dec = false;
@@ -111,6 +112,10 @@ void sampleIO() {
     // 3. Write updates to shared volatile state under the spinlock critical section
     portENTER_CRITICAL(&stateMux);
 
+    // A new squeeze after a real paddle release cancels cruise.
+    if (cruise_active && !regen_button_pressed && throttle == 0.0f && local_throttle > 0.0f) {
+        paddle_cancel_requested = true;
+    }
     last_regen_button_input = local_regen_button;
     regen_brake = local_regen_brake;
     regen_brake_percent = local_regen_brake_percent;
