@@ -23,6 +23,7 @@ extern volatile uint32_t can_messages_read;
 extern volatile uint16_t can_last_id;
 extern volatile uint8_t can_last_dlc;
 extern volatile bool battery_fault_active;
+extern volatile bool powertrain_estop_active;
 extern volatile float battery_soc;
 extern volatile float battery_low_temp_c;
 extern volatile float battery_high_temp_c;
@@ -35,7 +36,18 @@ extern volatile bool cruise_active;
 extern volatile float cruise_set_speed_mph;
 
 extern volatile bool pdc_direction_reverse;
+extern volatile bool pdc_park_brake_engaged;
 extern volatile bool pdc_direction_received;
 extern volatile uint32_t pdc_direction_received_ms;
+
+struct PdcCommand {
+    float fraction;
+    uint32_t received_ms;
+    bool received;
+};
+
+// Read and write command samples under stateMux
+extern PdcCommand pdc_throttle_command;
+extern PdcCommand pdc_regen_command;
 
 #endif

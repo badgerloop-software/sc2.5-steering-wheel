@@ -1,10 +1,13 @@
 #include <Arduino.h>
+#include <cmath>
 #include "canSteering.h"
 
 static const uint32_t CAN_SEND_TIMEOUT_MS = 10;
 static const uint32_t CRUISE_STATUS_INPUT_ID = 0x210;
-
-float stuff = 0.0;
+static const uint32_t PDC_THROTTLE_COMMAND_ID = 0x200;
+static const uint32_t PDC_REGEN_COMMAND_ID = 0x201;
+static const uint8_t PDC_DIRECTION_MASK = 1U << 0;
+static const uint8_t PDC_PARK_BRAKE_MASK = 1U << 4;
 volatile float speedsig = 0.0f;
 
 bool send_success;
@@ -12,6 +15,7 @@ volatile uint32_t can_messages_read = 0;
 volatile uint16_t can_last_id = 0;
 volatile uint8_t can_last_dlc = 0;
 volatile bool battery_fault_active = false;
+volatile bool powertrain_estop_active = false;
 volatile float battery_soc = 0.0f;
 volatile float battery_low_temp_c = 0.0f;
 volatile float battery_high_temp_c = 0.0f;
@@ -20,14 +24,41 @@ volatile float battery_low_cell_v = 0.0f;
 volatile float battery_pack_abs_current_a = 0.0f;
 volatile float battery_est_pack_v = 0.0f;
 volatile bool pdc_direction_reverse = false;
+volatile bool pdc_park_brake_engaged = false;
 volatile bool pdc_direction_received = false;
 volatile uint32_t pdc_direction_received_ms = 0;
 volatile bool cruise_active = false;
 volatile float cruise_set_speed_mph = 0.0f;
 
-static volatile bool bps_src_505 = false;
-// static volatile bool bps_src_506 = false;
-// static volatile bool bps_src_507 = false;
+PdcCommand pdc_throttle_command{};
+PdcCommand pdc_regen_command{};
+
+enum class PowertrainFaultUpdate {
+    None,
+    Clear,
+    Estop,
+    Battery,
+};
+
+static PowertrainFaultUpdate decodePowertrainFault(const CanFrame& message) {
+    const uint8_t length = message.data_length_code;
+    if (message.extd || message.rtr || (length != 1 && length != 3)) {
+        return PowertrainFaultUpdate::None;
+    }
+
+    const uint8_t fault_code = message.data[0];
+    if (fault_code == 0x00) {
+        return PowertrainFaultUpdate::Clear;
+    }
+    if (fault_code == 0x01) {
+        // The simulator's one-byte message reports a battery fault
+        return length == 1 ? PowertrainFaultUpdate::Battery : PowertrainFaultUpdate::Estop;
+    }
+    if (length == 3 && fault_code >= 0x02 && fault_code <= 0x05) {
+        return PowertrainFaultUpdate::Battery;
+    }
+    return PowertrainFaultUpdate::None;
+}
 
 static inline uint16_t readBeUint16(const uint8_t *data) {
     return (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
@@ -93,8 +124,8 @@ void CANSteering::readHandler(CanFrame msg) {
     float local_pack_abs_current_a = 0.0f;
     float local_est_pack_v = 0.0f;
     bool update_cell_pack = false;
-    float local_stuff = 0.0f;
-    bool update_stuff = false;
+    float command_fraction = 0.0f;
+    PdcCommand* received_command = nullptr;
     float local_speedsig = 0.0f;
     bool update_speedsig = false;
     bool local_cruise_active = false;
@@ -102,13 +133,8 @@ void CANSteering::readHandler(CanFrame msg) {
     bool update_cruise = false;
     bool update_direction = false;
     bool local_direction_reverse = false;
-
-    bool local_505 = false;
-    bool update_505 = false;
-    // bool local_506 = false;
-    // bool update_506 = false;
-    // bool local_507 = false;
-    // bool update_507 = false;
+    bool local_park_brake_engaged = false;
+    PowertrainFaultUpdate powertrain_fault_update = PowertrainFaultUpdate::None;
 
     switch (can_id){
         case 0x108:{
@@ -132,21 +158,22 @@ void CANSteering::readHandler(CanFrame msg) {
             }
             break;
         }
-        case 0x200:{
-            if (msg.data_length_code >= sizeof(float)) {
-                memcpy(&local_stuff, msg.data, sizeof(float));
-                update_stuff = true;
+        case PDC_THROTTLE_COMMAND_ID:
+        case PDC_REGEN_COMMAND_ID: {
+            if (!msg.extd && !msg.rtr && msg.data_length_code == sizeof(float)) {
+                memcpy(&command_fraction, msg.data, sizeof(command_fraction));
+                if (std::isfinite(command_fraction) && command_fraction >= 0.0f &&
+                    command_fraction <= 1.0f) {
+                    received_command = can_id == PDC_THROTTLE_COMMAND_ID
+                        ? &pdc_throttle_command : &pdc_regen_command;
+                }
             }
-            break;
-        }
-
-        case 0x201:{
-            // 0x201 is regen_brake from PCD — not used on display currently
             break;
         }
         case 0x207: {
             if (!msg.extd && !msg.rtr && msg.data_length_code >= 1) {
-                local_direction_reverse = (msg.data[0] & 1U) != 0;
+                local_direction_reverse = (msg.data[0] & PDC_DIRECTION_MASK) != 0;
+                local_park_brake_engaged = (msg.data[0] & PDC_PARK_BRAKE_MASK) != 0;
                 update_direction = true;
             }
             break;
@@ -160,9 +187,8 @@ void CANSteering::readHandler(CanFrame msg) {
             break;
         }
         case CRUISE_STATUS_INPUT_ID: {
-            // PDC cruise status: byte 0 = active, bytes 1-4 = target MPH.
-            // This is emitted when the PDC accepts a target or state change.
-            if (msg.data_length_code >= 1 + sizeof(float)) {
+            // The PDC reports changes to cruise state and target MPH
+            if (!msg.extd && !msg.rtr && msg.data_length_code >= 1 + sizeof(float)) {
                 local_cruise_active = msg.data[0] != 0;
                 memcpy(&local_cruise_set_speed_mph, &msg.data[1],
                        sizeof(local_cruise_set_speed_mph));
@@ -193,28 +219,9 @@ void CANSteering::readHandler(CanFrame msg) {
             }
             break;
         }
-        case 0x505: {
-            // Powertrain estop: 0 = fault, nonzero = OK
-            if (msg.data_length_code > 0) {
-                local_505 = msg.data[0] == 0x01;
-                update_505 = true;
-            }
+        case 0x505:
+            powertrain_fault_update = decodePowertrainFault(msg);
             break;
-        }
-        // case 0x506: {
-        //     if (msg.data_length_code > 0) {
-        //         local_506 = msg.data[0] == 0;
-        //         update_506 = true;
-        //     }
-        //     break;
-        // }
-        // case 0x507: {
-        //     if (msg.data_length_code > 0) {
-        //         local_507 = msg.data[0] == 0;
-        //         update_507 = true;
-        //     }
-        //     break;
-        // }
         default:
             break;
     }
@@ -223,6 +230,7 @@ void CANSteering::readHandler(CanFrame msg) {
     portENTER_CRITICAL(&stateMux);
     if (update_direction) {
         pdc_direction_reverse = local_direction_reverse;
+        pdc_park_brake_engaged = local_park_brake_engaged;
         pdc_direction_received = true;
         pdc_direction_received_ms = millis();
     }
@@ -240,18 +248,22 @@ void CANSteering::readHandler(CanFrame msg) {
         battery_est_pack_v = local_est_pack_v;
         battery_soc = local_battery_soc;
     }
-    if (update_505) {
-        bps_src_505 = local_505;
+    switch (powertrain_fault_update) {
+        case PowertrainFaultUpdate::Clear:
+            battery_fault_active = false;
+            powertrain_estop_active = false;
+            break;
+        case PowertrainFaultUpdate::Estop:
+            powertrain_estop_active = true;
+            break;
+        case PowertrainFaultUpdate::Battery:
+            battery_fault_active = true;
+            break;
+        case PowertrainFaultUpdate::None:
+            break;
     }
-    // if (update_506) {
-    //     bps_src_506 = local_506;
-    // }
-    // if (update_507) {
-    //     bps_src_507 = local_507;
-    // }
-    battery_fault_active = bps_src_505 /* || bps_src_506 || bps_src_507 */;
-    if (update_stuff) {
-        stuff = local_stuff;
+    if (received_command != nullptr) {
+        *received_command = {command_fraction, millis(), true};
     }
     if (update_speedsig) {
         speedsig = local_speedsig;
@@ -278,7 +290,7 @@ void CANSteering::sendSteeringData() {
     bool local_crz_main = crz_main;
     bool local_crz_inc = crz_inc;
     bool local_crz_dec = crz_dec;
-    bool local_battery_fault_active = battery_fault_active;
+    bool local_powertrain_fault_active = battery_fault_active || powertrain_estop_active;
     portEXIT_CRITICAL(&stateMux);
 
     send_success = true;
@@ -328,7 +340,7 @@ void CANSteering::sendSteeringData() {
     send_success &= tx_ok;
 
     // Lightings BPS fault: CAN 0x103 bit 0
-    uint8_t bps_light = local_battery_fault_active ? 1U : 0U;
+    uint8_t bps_light = local_powertrain_fault_active ? 1U : 0U;
     tx_ok = this->sendMessage(0x103, (void*)&bps_light, sizeof(bps_light), CAN_SEND_TIMEOUT_MS);
     send_success &= tx_ok;
 }
