@@ -1,8 +1,30 @@
+#include <zephyr/dt-bindings/adc/adc.h>
+#include <zephyr/dt-bindings/gpio/gpio.h>
 #include <zephyr/dt-bindings/mipi_dbi/mipi_dbi.h>
 
 / {
 	chosen {
 		zephyr,display = &tft;
+		zephyr,canbus = &twai;
+	};
+
+	/*
+	 * TODO: placeholder pins, replace with the real wiring. Update the names
+	 * in IOManagement.h to match. gpio1 starts at GPIO32, so <&gpio1 3> is GPIO35.
+	 */
+	zephyr,user {
+		signal-gpios =	<&gpio1 3 GPIO_ACTIVE_HIGH>, /* IO35 regen brake */
+				<&gpio0 16 GPIO_ACTIVE_HIGH>, /* IO16 headlight */
+				<&gpio0 17 GPIO_ACTIVE_HIGH>, /* IO17 left blink */
+				<&gpio0 18 GPIO_ACTIVE_HIGH>, /* IO18 right blink */
+				<&gpio0 8 GPIO_ACTIVE_HIGH>, /* IO8 direction switch */
+				<&gpio0 15 GPIO_ACTIVE_HIGH>, /* IO15 horn */
+				<&gpio1 15 GPIO_ACTIVE_HIGH>, /* IO47 hazards */
+				<&gpio0 4 GPIO_ACTIVE_HIGH>, /* IO4 drive mode */
+				<&gpio1 4 GPIO_ACTIVE_HIGH>, /* IO36 cruise main */
+				<&gpio1 5 GPIO_ACTIVE_HIGH>, /* IO37 cruise increase */
+				<&gpio1 6 GPIO_ACTIVE_HIGH>; /* IO38 cruise decrease */
+		io-channels = <&adc0 0>; /* IO1 throttle */
 	};
 
 	mipi_dbi {
@@ -46,6 +68,20 @@
 			pgc = [f0 09 0b 06 04 15 2f 54 42 3c 17 14 18 1b];
 			ngc = [e0 09 0b 06 04 03 2b 43 42 3b 16 14 17 1b];
 		};
+	};
+};
+
+&adc0 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	channel@0 {
+		reg = <0>;
+		zephyr,gain = "ADC_GAIN_1_4";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,resolution = <12>;
 	};
 };
 

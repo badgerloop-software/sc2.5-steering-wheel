@@ -1,13 +1,38 @@
 #include "odometer.h"
-#include <Preferences.h>
+#include "EEPROM.h"
+#include <zephyr/logging/log.h>
 
-static Preferences prefs;
+LOG_MODULE_REGISTER(odometer, LOG_LEVEL_INF);
+
+static constexpr int ODO_EEPROM_MAGIC_ADDRESS = 0;
+static constexpr int ODO_EEPROM_TENTHS_ADDRESS = 1; // 4 bytes, low byte first
+static constexpr uint8_t ODO_EEPROM_MAGIC = 0x0D;
+
 static uint32_t odoTenths = 0;      // stored value: tenths of a mile
 static double   accumulator = 0.0;  // fractional distance not yet committed
 
+static void saveTenths() {
+    for (int i = 0; i < 4; i++) {
+        EEPROM.update(ODO_EEPROM_TENTHS_ADDRESS + i, (uint8_t)(odoTenths >> (8 * i)));
+    }
+}
+
 void initOdometer() {
-    prefs.begin("odo", false);                   // namespace "odo", read-write
-    odoTenths = prefs.getUInt("tenths", 0);      // default 0 on first boot
+    if (EEPROM.getEEPROMStatus() != EEPROM_OK) {
+        LOG_ERR("EEPROM init failed");
+        return;
+    }
+
+    // default 0 on first boot
+    if (EEPROM.read(ODO_EEPROM_MAGIC_ADDRESS) != ODO_EEPROM_MAGIC) {
+        saveTenths();
+        EEPROM.update(ODO_EEPROM_MAGIC_ADDRESS, ODO_EEPROM_MAGIC);
+        return;
+    }
+
+    for (int i = 0; i < 4; i++) {
+        odoTenths |= (uint32_t)EEPROM.read(ODO_EEPROM_TENTHS_ADDRESS + i) << (8 * i);
+    }
 }
 
 void updateOdometer(float speedMph, uint32_t deltaMs) {
@@ -26,7 +51,7 @@ void updateOdometer(float speedMph, uint32_t deltaMs) {
         uint32_t wholeTenths = (uint32_t)accumulator;
         odoTenths += wholeTenths;
         accumulator -= (double)wholeTenths;
-        prefs.putUInt("tenths", odoTenths);
+        saveTenths();
     }
 }
 

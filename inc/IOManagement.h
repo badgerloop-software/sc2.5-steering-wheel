@@ -1,29 +1,50 @@
 #ifndef __IO_MANAGEMENT_H__
 #define __IO_MANAGEMENT_H__
 
-#include <Arduino.h>
+#include <stdint.h>
+#include <zephyr/kernel.h>
+#include <zephyr/drivers/adc.h>
+#include <zephyr/drivers/gpio.h>
 
-// Uncomment to enable Serial debug prints. Comment out for production
+// Uncomment to enable debug prints. Comment out for production
 // to save CPU cycles and reduce latency.
 // #define DEBUG_PRINTS
 
-// Macros for pins
-#define REGEN_BRAKE_PIN 35
-#define HEADLIGHT_PIN 16
-#define LEFT_BLINK_PIN 34
-#define RIGHT_BLINK_PIN 5
-#define DIRECTION_SWITCH_PIN 32
-#define HORN_PIN 33
-#define THROTTLE_PIN 12
-#define HAZARDS_PIN 14
-#define DRIVE_MODE_PIN 4
-#define CRZ_MAIN_PIN 25
-#define CRZ_INC_PIN 26
-#define CRZ_DEC_PIN 27
+#define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
 
-#define IO_UPDATE_PERIOD 100000 // us
+// Order matches signal-gpios in app.overlay
+static const struct gpio_dt_spec IO35 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 0);
+static const struct gpio_dt_spec IO16 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 1);
+static const struct gpio_dt_spec IO17 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 2);
+static const struct gpio_dt_spec IO18 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 3);
+static const struct gpio_dt_spec IO8 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 4);
+static const struct gpio_dt_spec IO15 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 5);
+static const struct gpio_dt_spec IO47 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 6);
+static const struct gpio_dt_spec IO4 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 7);
+static const struct gpio_dt_spec IO36 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 8);
+static const struct gpio_dt_spec IO37 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 9);
+static const struct gpio_dt_spec IO38 = GPIO_DT_SPEC_GET_BY_IDX(ZEPHYR_USER_NODE, signal_gpios, 10);
+static const struct adc_dt_spec IO1 = ADC_DT_SPEC_GET(ZEPHYR_USER_NODE);
+
+// Inputs. TODO: placeholder pins, replace with the real ESP32-S3 wiring
+#define REGEN_BRAKE_PIN       &IO35
+#define HEADLIGHT_PIN         &IO16
+#define LEFT_BLINK_PIN        &IO17
+#define RIGHT_BLINK_PIN       &IO18
+#define DIRECTION_SWITCH_PIN  &IO8
+#define HORN_PIN              &IO15
+#define HAZARDS_PIN           &IO47
+#define DRIVE_MODE_PIN        &IO4
+#define CRZ_MAIN_PIN          &IO36
+#define CRZ_INC_PIN           &IO37
+#define CRZ_DEC_PIN           &IO38
+#define THROTTLE_PIN          &IO1
+
+#define IO_UPDATE_PERIOD      10 // ms
 
 // Throttle pedal calibration (12-bit ADC counts)
+// TODO: measured with Arduino analogRead() on the old ESP32. Zephyr scales its
+// counts differently, so measure REST and FULL again on the ESP32-S3.
 #define THROTTLE_ADC_MAX  4095U
 #define THROTTLE_ADC_REST 721U   // idle pedal position -> 0% output
 #define THROTTLE_ADC_FULL 2078U  // full pedal press -> 100% output
@@ -64,12 +85,9 @@ extern volatile bool crz_inc;
 extern volatile bool crz_dec;
 extern volatile uint16_t number_reads;
 
-extern portMUX_TYPE stateMux;
+extern struct k_spinlock stateMux;
 
-// initialize digital and analog pins
+// initialize digital and analog pins, then sample them every IO_UPDATE_PERIOD
 void initIO();
-
-// Function to sample inputs - to be called by our FreeRTOS task
-void sampleIO();
 
 #endif

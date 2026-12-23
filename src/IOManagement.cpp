@@ -1,5 +1,15 @@
 #include "IOManagement.h"
 #include "canSteering.h"
+#include <zephyr/logging/log.h>
+
+LOG_MODULE_REGISTER(IOManagement, LOG_LEVEL_INF);
+
+static void interruptHandler(struct k_work *work);
+static void timer_expiry(struct k_timer *timer_id);
+static void timer_stop(struct k_timer *timer_id);
+
+K_WORK_DEFINE(timer_work, interruptHandler);
+K_TIMER_DEFINE(io_timer, timer_expiry, timer_stop);
 
 volatile Digital_Data digital_data;
 volatile float regen_brake;
@@ -13,7 +23,7 @@ volatile bool paddle_cancel_requested = false;
 volatile bool crz_main = false;
 volatile bool crz_inc = false;
 volatile bool crz_dec = false;
-portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
+struct k_spinlock stateMux;
 
 static bool headlight_state = false;
 static bool last_headlight_input = false;
@@ -52,6 +62,17 @@ static DebouncedCruiseButton decrease_button;
 
 static const uint16_t MAX_ANALOG_VALUE = THROTTLE_SENT_MAX;
 
+static uint16_t readThrottle() {
+    uint16_t raw = 0;
+    struct adc_sequence sequence = {};
+    sequence.buffer = &raw;
+    sequence.buffer_size = sizeof(raw);
+
+    adc_sequence_init_dt(THROTTLE_PIN, &sequence);
+    adc_read_dt(THROTTLE_PIN, &sequence);
+    return raw;
+}
+
 static bool toggleOnPress(bool input, bool &state, bool &last_input) {
     if (input && !last_input) {
         state = !state;
@@ -61,22 +82,22 @@ static bool toggleOnPress(bool input, bool &state, bool &last_input) {
     return state;
 }
 
-void sampleIO() {
+static void sampleIO() {
     // 1. Read all pins into local variables first (outside critical section to minimize interrupt latency)
-    bool local_regen_button = digitalRead(REGEN_BRAKE_PIN);
-    uint16_t local_throttle_raw = analogRead(THROTTLE_PIN);
-    bool local_headlight = digitalRead(HEADLIGHT_PIN);
-    bool local_left_blink = digitalRead(LEFT_BLINK_PIN);
-    bool local_right_blink = digitalRead(RIGHT_BLINK_PIN);
-    bool local_direction_switch = digitalRead(DIRECTION_SWITCH_PIN);
-    bool local_horn = digitalRead(HORN_PIN);
-    bool local_hazards = digitalRead(HAZARDS_PIN);
-    bool local_drive_mode = digitalRead(DRIVE_MODE_PIN);
-    bool local_crz_main = digitalRead(CRZ_MAIN_PIN);
-    bool local_crz_inc = digitalRead(CRZ_INC_PIN);
-    bool local_crz_dec = digitalRead(CRZ_DEC_PIN);
+    bool local_regen_button = gpio_pin_get_dt(REGEN_BRAKE_PIN);
+    uint16_t local_throttle_raw = readThrottle();
+    bool local_headlight = gpio_pin_get_dt(HEADLIGHT_PIN);
+    bool local_left_blink = gpio_pin_get_dt(LEFT_BLINK_PIN);
+    bool local_right_blink = gpio_pin_get_dt(RIGHT_BLINK_PIN);
+    bool local_direction_switch = gpio_pin_get_dt(DIRECTION_SWITCH_PIN);
+    bool local_horn = gpio_pin_get_dt(HORN_PIN);
+    bool local_hazards = gpio_pin_get_dt(HAZARDS_PIN);
+    bool local_drive_mode = gpio_pin_get_dt(DRIVE_MODE_PIN);
+    bool local_crz_main = gpio_pin_get_dt(CRZ_MAIN_PIN);
+    bool local_crz_inc = gpio_pin_get_dt(CRZ_INC_PIN);
+    bool local_crz_dec = gpio_pin_get_dt(CRZ_DEC_PIN);
 
-    const uint32_t current_time_ms = millis();
+    const uint32_t current_time_ms = k_uptime_get_32();
     const bool main_pressed = main_button.update(local_crz_main, current_time_ms);
     const bool increase_pressed = increase_button.update(local_crz_inc, current_time_ms);
     const bool decrease_pressed = decrease_button.update(local_crz_dec, current_time_ms);
@@ -105,12 +126,12 @@ void sampleIO() {
     {
         uint16_t throttle_raw_print = (uint16_t)local_throttle;
         float throttle_voltage = 3.3f * (float)throttle_raw_print / 4095.0f;
-        Serial.printf("Local throttle: raw=%u voltage=%.3fV\n", throttle_raw_print, throttle_voltage);
+        LOG_INF("Local throttle: raw=%u voltage=%.3fV", throttle_raw_print, (double)throttle_voltage);
     }
 #endif
 
     // 3. Write updates to shared volatile state under the spinlock critical section
-    portENTER_CRITICAL(&stateMux);
+    k_spinlock_key_t key = k_spin_lock(&stateMux);
 
     // A new squeeze after a real paddle release cancels cruise.
     if (cruise_active && !regen_button_pressed && throttle == 0.0f && local_throttle > 0.0f) {
@@ -163,47 +184,73 @@ void sampleIO() {
 
     number_reads++;
 
-    portEXIT_CRITICAL(&stateMux);
+    k_spin_unlock(&stateMux, key);
+}
+
+static void interruptHandler(struct k_work *work) {
+    sampleIO();
+}
+
+static void timer_expiry(struct k_timer *timer_id) {
+    /* Runs in interrupt context: keep it tiny and non-blocking */
+    k_work_submit(&timer_work);
+}
+
+static void timer_stop(struct k_timer *timer_id) {
+    /* Do nothing */
 }
 
 void initIO() {
-    // Initialize digital pins
-    pinMode(REGEN_BRAKE_PIN, INPUT);
-    pinMode(HEADLIGHT_PIN, INPUT);
-    pinMode(LEFT_BLINK_PIN, INPUT);
-    pinMode(RIGHT_BLINK_PIN, INPUT);
-    pinMode(DIRECTION_SWITCH_PIN, INPUT);
-    pinMode(HORN_PIN, INPUT);
-    pinMode(HAZARDS_PIN, INPUT);
-    pinMode(DRIVE_MODE_PIN, INPUT);
-    pinMode(CRZ_MAIN_PIN, INPUT);
-    pinMode(CRZ_INC_PIN, INPUT);
-    pinMode(CRZ_DEC_PIN, INPUT);
+    // Check hardware
+    if (!device_is_ready(DEVICE_DT_GET(DT_NODELABEL(gpio0))) ||
+        !device_is_ready(DEVICE_DT_GET(DT_NODELABEL(gpio1))) ||
+        !adc_is_ready_dt(THROTTLE_PIN)) {
+        LOG_ERR("GPIO or ADC not ready");
+        return;
+    }
 
-    last_headlight_input = digitalRead(HEADLIGHT_PIN);
-    last_left_blink_input = digitalRead(LEFT_BLINK_PIN);
-    last_right_blink_input = digitalRead(RIGHT_BLINK_PIN);
-    last_direction_switch_input = digitalRead(DIRECTION_SWITCH_PIN);
-    last_hazards_input = digitalRead(HAZARDS_PIN);
-    last_drive_mode_input = digitalRead(DRIVE_MODE_PIN);
-    main_button.candidate_pressed = digitalRead(CRZ_MAIN_PIN);
+    // Initialize digital pins
+    gpio_pin_configure_dt(REGEN_BRAKE_PIN, GPIO_INPUT);
+    gpio_pin_configure_dt(HEADLIGHT_PIN, GPIO_INPUT);
+    gpio_pin_configure_dt(LEFT_BLINK_PIN, GPIO_INPUT);
+    gpio_pin_configure_dt(RIGHT_BLINK_PIN, GPIO_INPUT);
+    gpio_pin_configure_dt(DIRECTION_SWITCH_PIN, GPIO_INPUT);
+    gpio_pin_configure_dt(HORN_PIN, GPIO_INPUT);
+    gpio_pin_configure_dt(HAZARDS_PIN, GPIO_INPUT);
+    gpio_pin_configure_dt(DRIVE_MODE_PIN, GPIO_INPUT);
+    gpio_pin_configure_dt(CRZ_MAIN_PIN, GPIO_INPUT);
+    gpio_pin_configure_dt(CRZ_INC_PIN, GPIO_INPUT);
+    gpio_pin_configure_dt(CRZ_DEC_PIN, GPIO_INPUT);
+
+    // Initialize analog pin
+    adc_channel_setup_dt(THROTTLE_PIN);
+
+    last_headlight_input = gpio_pin_get_dt(HEADLIGHT_PIN);
+    last_left_blink_input = gpio_pin_get_dt(LEFT_BLINK_PIN);
+    last_right_blink_input = gpio_pin_get_dt(RIGHT_BLINK_PIN);
+    last_direction_switch_input = gpio_pin_get_dt(DIRECTION_SWITCH_PIN);
+    last_hazards_input = gpio_pin_get_dt(HAZARDS_PIN);
+    last_drive_mode_input = gpio_pin_get_dt(DRIVE_MODE_PIN);
+    main_button.candidate_pressed = gpio_pin_get_dt(CRZ_MAIN_PIN);
     main_button.stable_pressed = main_button.candidate_pressed;
-    main_button.candidate_since_ms = millis();
-    last_regen_button_input = digitalRead(REGEN_BRAKE_PIN);
-    increase_button.candidate_pressed = digitalRead(CRZ_INC_PIN);
+    main_button.candidate_since_ms = k_uptime_get_32();
+    last_regen_button_input = gpio_pin_get_dt(REGEN_BRAKE_PIN);
+    increase_button.candidate_pressed = gpio_pin_get_dt(CRZ_INC_PIN);
     increase_button.stable_pressed = increase_button.candidate_pressed;
-    increase_button.candidate_since_ms = millis();
-    decrease_button.candidate_pressed = digitalRead(CRZ_DEC_PIN);
+    increase_button.candidate_since_ms = k_uptime_get_32();
+    decrease_button.candidate_pressed = gpio_pin_get_dt(CRZ_DEC_PIN);
     decrease_button.stable_pressed = decrease_button.candidate_pressed;
-    decrease_button.candidate_since_ms = millis();
+    decrease_button.candidate_since_ms = k_uptime_get_32();
 
     // Default to forward on boot; first sampleIO() only seeds edge detection.
     direction_switch_state = false;
     direction_input_armed = false;
-    portENTER_CRITICAL(&stateMux);
+    k_spinlock_key_t key = k_spin_lock(&stateMux);
     digital_data.direction_switch = false;
-    portEXIT_CRITICAL(&stateMux);
+    k_spin_unlock(&stateMux, key);
 
-    // Seed inputs once at startup so values are valid before first task execution.
+    // Seed inputs once at startup so values are valid before the timer first fires.
     sampleIO();
+
+    k_timer_start(&io_timer, K_MSEC(IO_UPDATE_PERIOD), K_MSEC(IO_UPDATE_PERIOD));
 }

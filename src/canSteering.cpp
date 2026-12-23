@@ -1,8 +1,11 @@
-#include <Arduino.h>
 #include "canSteering.h"
+#include <cstring>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
 
-static const uint32_t CAN_SEND_TIMEOUT_MS = 10;
-static const uint32_t CRUISE_STATUS_INPUT_ID = 0x210;
+LOG_MODULE_REGISTER(canSteering, LOG_LEVEL_INF);
+
+static const int CAN_SEND_TIMEOUT_MS = 10;
 
 float stuff = 0.0;
 volatile float speedsig = 0.0f;
@@ -77,12 +80,15 @@ static float decodePackAbsCurrentA(uint16_t raw_current) {
     return (float)magnitude * PACK_CURRENT_SCALE_A;
 }
 
-CANSteering::CANSteering(int8_t tx, int8_t rx, uint16_t tx_queue, uint16_t rx_queue, uint16_t frequency) : ESP32CANManager(tx, rx, tx_queue, rx_queue, frequency) {};
-void CANSteering::readHandler(CanFrame msg) {
+CANSteering::CANSteering(const struct device * canDevice, const uint32_t targetIDList[], size_t targetIDListSize, uint32_t frequency) :
+    ZephyrCAN(canDevice, targetIDList, targetIDListSize, frequency)
+    {}
+
+void CANSteering::readHandler(struct can_frame * msg) {
     // 1. Prepare local variables to update under spinlock
-    const uint32_t can_id = msg.identifier & 0x7FFu;
+    const uint32_t can_id = msg->id & 0x7FFu;
     uint16_t local_last_id = (uint16_t)can_id;
-    uint8_t local_last_dlc = msg.data_length_code;
+    uint8_t local_last_dlc = msg->dlc;
 
     float local_battery_soc = 0.0f;
     float local_low_temp_c = 0.0f;
@@ -111,69 +117,69 @@ void CANSteering::readHandler(CanFrame msg) {
     // bool update_507 = false;
 
     switch (can_id){
-        case 0x108:{
+        case BATTERY_TEMPS_ID: {
             // Low/High Temperature: big-endian uint16, 1 C (matches powertrain)
-            if (msg.data_length_code >= 4) {
-                local_low_temp_c = (float)readBeUint16(&msg.data[0]);
-                local_high_temp_c = (float)readBeUint16(&msg.data[2]);
+            if (msg->dlc >= 4) {
+                local_low_temp_c = (float)readBeUint16(&msg->data[0]);
+                local_high_temp_c = (float)readBeUint16(&msg->data[2]);
                 update_temps = true;
             }
             break;
         }
-        case 0x109:{
+        case BATTERY_CELL_PACK_ID: {
             // High/Low cell V (0.0001 V), Pack Abs Current (0x8000 midscale, 0.1 A)
-            if (msg.data_length_code >= 6) {
-                local_high_cell_v = (float)readBeUint16(&msg.data[0]) * CELL_VOLTAGE_SCALE_V;
-                local_low_cell_v = (float)readBeUint16(&msg.data[2]) * CELL_VOLTAGE_SCALE_V;
-                local_pack_abs_current_a = decodePackAbsCurrentA(readBeUint16(&msg.data[4]));
+            if (msg->dlc >= 6) {
+                local_high_cell_v = (float)readBeUint16(&msg->data[0]) * CELL_VOLTAGE_SCALE_V;
+                local_low_cell_v = (float)readBeUint16(&msg->data[2]) * CELL_VOLTAGE_SCALE_V;
+                local_pack_abs_current_a = decodePackAbsCurrentA(readBeUint16(&msg->data[4]));
                 local_est_pack_v = ((local_high_cell_v + local_low_cell_v) / 2.0f) * SERIES_COUNT;
                 local_battery_soc = socFromPackVoltage(local_est_pack_v);
                 update_cell_pack = true;
             }
             break;
         }
-        case 0x200:{
-            if (msg.data_length_code >= sizeof(float)) {
-                memcpy(&local_stuff, msg.data, sizeof(float));
+        case STUFF_ID: {
+            if (msg->dlc >= sizeof(float)) {
+                memcpy(&local_stuff, msg->data, sizeof(float));
                 update_stuff = true;
             }
             break;
         }
 
-        case 0x201:{
+        case PDC_REGEN_BRAKE_ID: {
             // 0x201 is regen_brake from PCD — not used on display currently
             break;
         }
-        case 0x207: {
-            if (!msg.extd && !msg.rtr && msg.data_length_code >= 1) {
-                local_direction_reverse = (msg.data[0] & 1U) != 0;
+        case PDC_DIRECTION_ID: {
+            if (!(msg->flags & (CAN_FRAME_IDE | CAN_FRAME_RTR)) && msg->dlc >= 1) {
+                local_direction_reverse = (msg->data[0] & 1U) != 0;
                 update_direction = true;
             }
             break;
         }
-        case 0x208:{
+        case SPEEDSIG_ID: {
             // mph from PCD (matches canPDC.cpp sendMessage(0x208, &mph, ...))
-            if (msg.data_length_code >= sizeof(float)) {
-                memcpy(&local_speedsig, msg.data, sizeof(float));
+            if (msg->dlc >= sizeof(float)) {
+                memcpy(&local_speedsig, msg->data, sizeof(float));
                 update_speedsig = true;
             }
             break;
         }
-        case CRUISE_STATUS_INPUT_ID: {
+        case CRUISE_STATUS_ID: {
             // PDC cruise status: byte 0 = active, bytes 1-4 = target MPH.
             // This is emitted when the PDC accepts a target or state change.
-            if (!msg.extd && !msg.rtr && msg.data_length_code >= 1 + sizeof(float)) {
-                local_cruise_active = msg.data[0] != 0;
-                memcpy(&local_cruise_set_speed_mph, &msg.data[1],
+            if (!(msg->flags & (CAN_FRAME_IDE | CAN_FRAME_RTR)) && msg->dlc >= 1 + sizeof(float)) {
+                local_cruise_active = msg->data[0] != 0;
+                memcpy(&local_cruise_set_speed_mph, &msg->data[1],
                        sizeof(local_cruise_set_speed_mph));
                 update_cruise = true;
             }
             break;
         }
-        case 0x302: {
-            if (msg.data_length_code >= sizeof(uint16_t)) {
+        case THROTTLE_RAW_ID: {
+            if (msg->dlc >= sizeof(uint16_t)) {
                 uint16_t throttle_raw = 0;
-                memcpy(&throttle_raw, msg.data, sizeof(uint16_t));
+                memcpy(&throttle_raw, msg->data, sizeof(uint16_t));
 
                 const uint16_t ADC_MIN = 869;   // ~0.7V at rest
                 const uint16_t ADC_MAX = 3228;  // ~2.6V at full press
@@ -188,29 +194,29 @@ void CANSteering::readHandler(CanFrame msg) {
                 }
 
 #ifdef DEBUG_PRINTS
-                Serial.printf("CAN 0x302: raw=%u normalized=%.3f\n", throttle_raw, acc_in);
+                LOG_INF("CAN 0x302: raw=%u normalized=%.3f", throttle_raw, (double)acc_in);
 #endif
             }
             break;
         }
-        case 0x505: {
+        case BATTERY_FAULT_ACTIVE_ID: {
             // Powertrain estop: 0 = fault, nonzero = OK
-            if (msg.data_length_code > 0) {
-                local_505 = msg.data[0] == 0x01;
+            if (msg->dlc > 0) {
+                local_505 = msg->data[0] == 0x01;
                 update_505 = true;
             }
             break;
         }
         // case 0x506: {
-        //     if (msg.data_length_code > 0) {
-        //         local_506 = msg.data[0] == 0;
+        //     if (msg->dlc > 0) {
+        //         local_506 = msg->data[0] == 0;
         //         update_506 = true;
         //     }
         //     break;
         // }
         // case 0x507: {
-        //     if (msg.data_length_code > 0) {
-        //         local_507 = msg.data[0] == 0;
+        //     if (msg->dlc > 0) {
+        //         local_507 = msg->data[0] == 0;
         //         update_507 = true;
         //     }
         //     break;
@@ -220,11 +226,11 @@ void CANSteering::readHandler(CanFrame msg) {
     }
 
     // 2. Commit updates under the spinlock critical section
-    portENTER_CRITICAL(&stateMux);
+    k_spinlock_key_t key = k_spin_lock(&stateMux);
     if (update_direction) {
         pdc_direction_reverse = local_direction_reverse;
         pdc_direction_received = true;
-        pdc_direction_received_ms = millis();
+        pdc_direction_received_ms = k_uptime_get_32();
     }
     can_messages_read++;
     can_last_id = local_last_id;
@@ -263,15 +269,12 @@ void CANSteering::readHandler(CanFrame msg) {
         cruise_active = local_cruise_active;
         cruise_set_speed_mph = local_cruise_set_speed_mph;
     }
-    portEXIT_CRITICAL(&stateMux);
+    k_spin_unlock(&stateMux, key);
 }
 
 void CANSteering::sendSteeringData() {
-    // Drain pending RX before TX so BMS frames are less likely to overflow the queue
-    this->runQueue(2);
-
     // 1. Copy shared volatile variables under critical section
-    portENTER_CRITICAL(&stateMux);
+    k_spinlock_key_t key = k_spin_lock(&stateMux);
     uint8_t local_regen_brake_percent = regen_brake_percent;
     float local_throttle = throttle;
     Digital_Data local_digital_data = const_cast<Digital_Data&>(digital_data);
@@ -283,7 +286,7 @@ void CANSteering::sendSteeringData() {
     bool local_crz_inc = crz_inc;
     bool local_crz_dec = crz_dec;
     bool local_battery_fault_active = battery_fault_active;
-    portEXIT_CRITICAL(&stateMux);
+    k_spin_unlock(&stateMux, key);
 
     send_success = true;
 
@@ -306,36 +309,36 @@ void CANSteering::sendSteeringData() {
     digital_payload |= (local_crz_dec ? 1U : 0U) << 7;
 
     uint8_t steering_on = 1;
-    send_success &= this->sendMessage(0x399, (void*)&steering_on, sizeof(uint8_t));
+    send_success &= this->sendMessage(STEERING_ON_ID, (void*)&steering_on, sizeof(uint8_t)) == 0;
 
     uint8_t control_payload[2] = {
         digital_payload, static_cast<uint8_t>(local_cancel_cruise ? 1U : 0U)
     };
-    bool tx_ok = this->sendMessage(0x300, control_payload, sizeof(control_payload), CAN_SEND_TIMEOUT_MS);
+    bool tx_ok = this->sendMessage(CONTROL_PAYLOAD_ID, control_payload, sizeof(control_payload), CAN_SEND_TIMEOUT_MS) == 0;
     send_success &= tx_ok;
 
-    tx_ok = this->sendMessage(0x301, (void*)&regen_brake_normalized, sizeof(float), CAN_SEND_TIMEOUT_MS);
+    tx_ok = this->sendMessage(REGEN_BRAKE_NORMALIZED_ID, (void*)&regen_brake_normalized, sizeof(float), CAN_SEND_TIMEOUT_MS) == 0;
     send_success &= tx_ok;
 
-    tx_ok = this->sendMessage(0x302, (void*)&throttle_raw, sizeof(throttle_raw), CAN_SEND_TIMEOUT_MS);
+    tx_ok = this->sendMessage(THROTTLE_RAW_ID, (void*)&throttle_raw, sizeof(throttle_raw), CAN_SEND_TIMEOUT_MS) == 0;
 #ifdef DEBUG_PRINTS
     if (!tx_ok) {
-        Serial.printf("Failed to send CAN 0x302: raw=%u\n", throttle_raw);
+        LOG_INF("Failed to send CAN 0x302: raw=%u", throttle_raw);
     } else {
-        Serial.printf("Sent CAN 0x302: raw=%u\n", throttle_raw);
+        LOG_INF("Sent CAN 0x302: raw=%u", throttle_raw);
     }
 #endif
     send_success &= tx_ok;
 
-    tx_ok = this->sendMessage(0x303, (void*)&local_drive_mode, sizeof(uint8_t), CAN_SEND_TIMEOUT_MS);
+    tx_ok = this->sendMessage(DRIVE_MODE_ID, (void*)&local_drive_mode, sizeof(uint8_t), CAN_SEND_TIMEOUT_MS) == 0;
     send_success &= tx_ok;
 
     bool hazard_blink = local_hazards && blink_phase;
-    tx_ok = this->sendMessage(0x304, (void*)&hazard_blink, sizeof(bool), CAN_SEND_TIMEOUT_MS);
+    tx_ok = this->sendMessage(HAZARD_BLINK_ID, (void*)&hazard_blink, sizeof(bool), CAN_SEND_TIMEOUT_MS) == 0;
     send_success &= tx_ok;
 
     // Lightings BPS fault: CAN 0x103 bit 0
     uint8_t bps_light = local_battery_fault_active ? 1U : 0U;
-    tx_ok = this->sendMessage(0x103, (void*)&bps_light, sizeof(bps_light), CAN_SEND_TIMEOUT_MS);
+    tx_ok = this->sendMessage(BPS_LIGHT_ID, (void*)&bps_light, sizeof(bps_light), CAN_SEND_TIMEOUT_MS) == 0;
     send_success &= tx_ok;
 }
