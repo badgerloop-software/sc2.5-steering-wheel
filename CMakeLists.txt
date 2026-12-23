@@ -30,6 +30,7 @@ target_sources(app
         src/IOManagement.cpp
         src/canSteering.cpp
         src/display.cpp
+        src/tft.cpp
         src/odometer.cpp
 )
 

@@ -1,22 +1,60 @@
-#include <zephyr/dt-bindings/pinctrl/esp32-pinctrl.h>
+#include <zephyr/dt-bindings/mipi_dbi/mipi_dbi.h>
 
-/* The devkit puts I2C0 on GPIO21/22, which this board uses for CAN */
-&i2c0 {
-	status = "disabled";
-};
+/ {
+	chosen {
+		zephyr,display = &tft;
+	};
 
-&pinctrl {
-	twai_default: twai_default {
-		group1 {
-			pinmux = <TWAI_TX_GPIO21>,
-				 <TWAI_RX_GPIO22>;
+	mipi_dbi {
+		compatible = "zephyr,mipi-dbi-spi";
+		spi-dev = <&spi2>;
+		dc-gpios = <&gpio0 9 GPIO_ACTIVE_HIGH>;
+		/*
+		 * The display driver does not start without a reset pin. If the
+		 * panel's reset is tied to the board's reset, point this at an
+		 * unused GPIO.
+		 */
+		reset-gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
+		write-only;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		tft: st7796s@0 {
+			compatible = "sitronix,st7796s";
+			reg = <0>;
+			mipi-max-frequency = <27000000>;
+			mipi-mode = "MIPI_DBI_MODE_SPI_4WIRE";
+
+			/* Landscape, same as TFT_eSPI setRotation(1): MV | BGR */
+			width = <480>;
+			height = <320>;
+			madctl = <0x28>;
+			/*
+			 * With BGR set the driver reports little-endian pixels, but
+			 * over SPI the panel takes the high byte first. This makes
+			 * the reported format match; it does not change the panel.
+			 */
+			rgb-is-inverted;
+
+			/* Panel settings from TFT_eSPI's ST7796_Init.h */
+			invert-mode = "1-dot";
+			dfc = [80 02 3b];
+			pwr2 = <0x06>;
+			pwr3 = <0xa7>;
+			vcmpctl = <0x18>;
+			doca = [40 8a 00 00 29 19 a5 33];
+			pgc = [f0 09 0b 06 04 15 2f 54 42 3c 17 14 18 1b];
+			ngc = [e0 09 0b 06 04 03 2b 43 42 3b 16 14 17 1b];
 		};
 	};
 };
 
-/* zephyr,canbus already points at &twai in the ESP32 SoC dtsi */
-&twai {
-	pinctrl-0 = <&twai_default>;
-	pinctrl-names = "default";
+&dma {
 	status = "okay";
+};
+
+&spi2 {
+	dma-enabled;
+	dmas = <&dma 0>, <&dma 1>;
+	dma-names = "rx", "tx";
 };
