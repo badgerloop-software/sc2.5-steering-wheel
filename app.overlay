@@ -1,0 +1,22 @@
+#include <zephyr/dt-bindings/pinctrl/esp32-pinctrl.h>
+
+/* The devkit puts I2C0 on GPIO21/22, which this board uses for CAN */
+&i2c0 {
+	status = "disabled";
+};
+
+&pinctrl {
+	twai_default: twai_default {
+		group1 {
+			pinmux = <TWAI_TX_GPIO21>,
+				 <TWAI_RX_GPIO22>;
+		};
+	};
+};
+
+/* zephyr,canbus already points at &twai in the ESP32 SoC dtsi */
+&twai {
+	pinctrl-0 = <&twai_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
