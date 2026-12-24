@@ -1,7 +1,5 @@
 cmake_minimum_required(VERSION 3.28.0)
 
-# embedded-pio/adc and embedded-pio/dac are left out: they wrap the STM32 HAL
-# and the steering wheel is an ESP32.
 list(
     APPEND 
     EXTRA_CONF_FILE
