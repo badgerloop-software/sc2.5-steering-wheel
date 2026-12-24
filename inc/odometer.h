@@ -5,7 +5,7 @@
 
 /**
  * Load the odometer value from NVS flash.
- * Call once in setup().
+ * Call once in main().
  */
 void initOdometer();
 

@@ -1,21 +1,20 @@
 #ifndef __CAN_STEERING_H__
 #define __CAN_STEERING_H__
 
-#include <ESP32-TWAI-CAN.hpp>
-#include "esp32canmanager.h"
+#include "zephyrcan.h"
+#include "const.h"
 #include "IOManagement.h"
 
-#define CAN_QUEUE_PERIOD     50
 #define BLINK_DELAY_MS       400
 
 inline bool getBlinkPhase() {
-    return ((millis() / BLINK_DELAY_MS) % 2) != 0;
+    return ((k_uptime_get_32() / BLINK_DELAY_MS) % 2) != 0;
 }
 
-class CANSteering : public ESP32CANManager {
+class CANSteering : public ZephyrCAN {
     public:
-        CANSteering(int8_t tx, int8_t rx, uint16_t tx_queue, uint16_t rx_queue, uint16_t frequency = DEFAULT_ESP32_CAN_FREQ);
-        void readHandler(CanFrame msg);
+        CANSteering(const struct device *canDevice, const uint32_t targetIDList[], size_t targetIDListSize, uint32_t frequency = CAN_FREQUENCY);
+        void readHandler(struct can_frame * msg);
         void sendSteeringData();
 };
 
@@ -30,5 +29,12 @@ extern volatile float battery_high_cell_v;
 extern volatile float battery_low_cell_v;
 extern volatile float battery_pack_abs_current_a;
 extern volatile float battery_est_pack_v;
+extern volatile float speedsig;
+extern volatile bool cruise_active;
+extern volatile float cruise_set_speed_mph;
+
+extern volatile bool pdc_direction_reverse;
+extern volatile bool pdc_direction_received;
+extern volatile uint32_t pdc_direction_received_ms;
 
 #endif
